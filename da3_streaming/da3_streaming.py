@@ -130,7 +130,10 @@ def remove_duplicates(data_list):
 
 
 class DA3_Streaming:
-    def __init__(self, image_dir, save_dir, config, gt_extrinsics=None, gt_intrinsics=None):
+    def __init__(
+        self, image_dir, save_dir, config,
+        gt_extrinsics=None, gt_intrinsics=None, model=None,
+    ):
         self.config = config
 
         self.chunk_size = self.config["Model"]["chunk_size"]
@@ -167,16 +170,19 @@ class DA3_Streaming:
 
         self.delete_temp_files = self.config["Model"]["delete_temp_files"]
 
-        print("Loading model...")
-
-        with open(self.config["Weights"]["DA3_CONFIG"]) as f:
-            config = json.load(f)
-        self.model = DepthAnything3(**config)
-        weight = load_file(self.config["Weights"]["DA3"])
-        self.model.load_state_dict(weight, strict=False)
-
-        self.model.eval()
-        self.model = self.model.to(self.device)
+        if model is not None:
+            # Use externally provided model (avoids double loading)
+            self.model = model
+            print("Using externally provided DA3 model.")
+        else:
+            print("Loading model...")
+            with open(self.config["Weights"]["DA3_CONFIG"]) as f:
+                config = json.load(f)
+            self.model = DepthAnything3(**config)
+            weight = load_file(self.config["Weights"]["DA3"])
+            self.model.load_state_dict(weight, strict=False)
+            self.model.eval()
+            self.model = self.model.to(self.device)
 
         self.skyseg_session = None
 
