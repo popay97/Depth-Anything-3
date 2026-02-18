@@ -130,7 +130,7 @@ def remove_duplicates(data_list):
 
 
 class DA3_Streaming:
-    def __init__(self, image_dir, save_dir, config):
+    def __init__(self, image_dir, save_dir, config, gt_extrinsics=None, gt_intrinsics=None):
         self.config = config
 
         self.chunk_size = self.config["Model"]["chunk_size"]
@@ -147,6 +147,10 @@ class DA3_Streaming:
         self.img_dir = image_dir
         self.img_list = None
         self.output_dir = save_dir
+
+        # GT conditioning (optional) — w2c extrinsics [N, 3, 4] or [N, 4, 4]
+        self.gt_extrinsics = gt_extrinsics
+        self.gt_intrinsics = gt_intrinsics
 
         self.result_unaligned_dir = os.path.join(save_dir, "_tmp_results_unaligned")
         self.result_aligned_dir = os.path.join(save_dir, "_tmp_results_aligned")
@@ -253,12 +257,35 @@ class DA3_Streaming:
     def process_single_chunk(self, range_1, chunk_idx=None, range_2=None, is_loop=False):
         start_idx, end_idx = range_1
         chunk_image_paths = self.img_list[start_idx:end_idx]
+
+        # Slice GT conditioning for this chunk (if provided)
+        chunk_ext = None
+        chunk_int = None
+        if self.gt_extrinsics is not None:
+            chunk_ext = self.gt_extrinsics[start_idx:end_idx]
+        if self.gt_intrinsics is not None:
+            chunk_int = self.gt_intrinsics[start_idx:end_idx]
+
         if range_2 is not None:
-            start_idx, end_idx = range_2
-            chunk_image_paths += self.img_list[start_idx:end_idx]
+            r2_start, r2_end = range_2
+            chunk_image_paths += self.img_list[r2_start:r2_end]
+            if self.gt_extrinsics is not None:
+                chunk_ext = np.concatenate(
+                    [self.gt_extrinsics[start_idx:end_idx],
+                     self.gt_extrinsics[r2_start:r2_end]], axis=0,
+                )
+            if self.gt_intrinsics is not None:
+                chunk_int = np.concatenate(
+                    [self.gt_intrinsics[start_idx:end_idx],
+                     self.gt_intrinsics[r2_start:r2_end]], axis=0,
+                )
 
         # images = load_and_preprocess_images(chunk_image_paths).to(self.device)
         print(f"Loaded {len(chunk_image_paths)} images")
+        if chunk_ext is not None:
+            print(f"  GT extrinsics shape: {chunk_ext.shape}")
+        if chunk_int is not None:
+            print(f"  GT intrinsics shape: {chunk_int.shape}")
 
         ref_view_strategy = self.config["Model"][
             "ref_view_strategy" if not is_loop else "ref_view_strategy_loop"
@@ -270,7 +297,12 @@ class DA3_Streaming:
                 images = chunk_image_paths
                 # images: ['xxx.png', 'xxx.png', ...]
 
-                predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy)
+                predictions = self.model.inference(
+                    images,
+                    ref_view_strategy=ref_view_strategy,
+                    extrinsics=chunk_ext,
+                    intrinsics=chunk_int,
+                )
 
                 predictions.depth = np.squeeze(predictions.depth)
                 predictions.conf -= 1.0
@@ -696,6 +728,10 @@ class DA3_Streaming:
 
         self.save_camera_poses()
 
+        # If GT poses provided, also save GT-unprojected point cloud
+        if self.gt_extrinsics is not None:
+            self._save_gt_override_pointcloud()
+
         print("Done.")
 
     def run(self):
@@ -815,6 +851,69 @@ class DA3_Streaming:
                 )
 
         print(f"Camera poses visualization saved to {ply_path}")
+
+    def _save_gt_override_pointcloud(self):
+        """Save point clouds unprojected using GT poses instead of predicted poses.
+
+        Uses the predicted depth + confidence (which benefit from conditioning)
+        but GT extrinsics for the final unprojection. This isolates depth quality
+        from pose estimation quality.
+
+        Outputs saved to ``pcd_gt_override/`` directory.
+        """
+        gt_pcd_dir = os.path.join(self.output_dir, "pcd_gt_override")
+        os.makedirs(gt_pcd_dir, exist_ok=True)
+
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_start, chunk_end = self.chunk_indices[chunk_idx]
+
+            chunk_data = np.load(
+                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"),
+                allow_pickle=True,
+            ).item()
+
+            # Use GT extrinsics for this chunk's frames
+            gt_ext_chunk = self.gt_extrinsics[chunk_start:chunk_end]
+            # Ensure [N, 3, 4] shape for depth_to_point_cloud_vectorized
+            if gt_ext_chunk.ndim == 3 and gt_ext_chunk.shape[1] == 4:
+                gt_ext_chunk = gt_ext_chunk[:, :3, :]
+
+            # Use GT intrinsics if available, otherwise use predicted
+            if self.gt_intrinsics is not None:
+                intr = self.gt_intrinsics[chunk_start:chunk_end]
+            else:
+                intr = chunk_data.intrinsics
+
+            points = depth_to_point_cloud_vectorized(
+                chunk_data.depth, intr, gt_ext_chunk,
+            )
+            colors = chunk_data.processed_images
+            confs = chunk_data.conf
+
+            ply_path = os.path.join(gt_pcd_dir, f"{chunk_idx}_pcd.ply")
+            save_confident_pointcloud_batch(
+                points=points,
+                colors=colors,
+                confs=confs,
+                output_path=ply_path,
+                conf_threshold=np.mean(confs)
+                * self.config["Model"]["Pointcloud_Save"]["conf_threshold_coef"],
+                sample_ratio=self.config["Model"]["Pointcloud_Save"]["sample_ratio"],
+            )
+
+        print(f"GT override point clouds saved to {gt_pcd_dir}")
+
+    def run_from_list(self, image_paths):
+        """Run streaming pipeline on an explicit list of image paths.
+
+        Args:
+            image_paths: Iterable of image file paths.
+        """
+        self.img_list = list(image_paths)
+        if len(self.img_list) == 0:
+            raise ValueError("Empty image list")
+        print(f"Processing {len(self.img_list)} images from explicit list")
+        self.process_long_sequence()
 
     def close(self):
         """
